@@ -752,10 +752,16 @@ with tabs[2]:
             st.info(f'No {kind.lower()} in the network yet.')
         else:
             eid = st.selectbox(ng.TYPE_OF[kind], opts, key='doc_id')
-            f = st.file_uploader('Document', type=['pdf', 'png', 'jpg', 'jpeg', 'xlsx', 'xls', 'csv', 'txt'], key='doc_file')
+            f = st.file_uploader('Document, or the transformer differential settings file (.x3v)', type=['pdf', 'png', 'jpg', 'jpeg', 'xlsx', 'xls', 'csv', 'txt', 'x3v'],
+                                 key='doc_file')
             if f is not None:
-                txt, how_ = ni.extract_text(f.getvalue(), f.name)
-                vals = ni.equipment_values(txt)
+                if f.name.lower().endswith('.x3v'):
+                    import easergy_x3v
+                    vals, xinfo = easergy_x3v.equipment_values(f.getvalue())
+                    how_ = f"settings file {xinfo.get('model', '')}, ends " + ' / '.join(f'{v:g}' for v in xinfo.get('ends kV', [])) + ' kV'
+                else:
+                    txt, how_ = ni.extract_text(f.getvalue(), f.name)
+                    vals = ni.equipment_values(txt)
                 st.caption(f'Read as {how_}. Found: ' + (', '.join(f'{k} {v}' for k, v in vals.items()) or 'nothing recognised'))
                 P = ni.equipment_proposal(vals, D, kind, eid)
                 if len(P):
