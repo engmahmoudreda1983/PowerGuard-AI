@@ -104,6 +104,17 @@ SCHEMA = {
         'Rated MW': ('MW', 'Rated power', 600.0, 'num'),
         'In Service': ('', '1 = in service, 0 = out of service', 1, 'num'),
     },
+    'Earthing': {
+        'Earthing Point': ('', 'Zero-sequence source: transformers with an earthed star and a delta winding (e.g. HVDC converter transformers YNd, '
+                               'earthing transformers) that are not drawn as transformers', None, 'id'),
+        'Bus': ('', 'Bus of the earthed star point', None, 'text'),
+        'Vector Group': ('', 'YNd (earthed star + delta: carries zero-sequence current). YNy units without a delta carry none and are left out', 'YNd11', 'text'),
+        'Units': ('', 'Number of identical units in service', 1, 'num'),
+        'MVA': ('MVA', 'Rated power of one unit', 380.0, 'num'),
+        'uk %': ('%', 'Short-circuit voltage of one unit', 16.0, 'num'),
+        'X0/X1': ('', 'Zero to positive sequence impedance ratio of the unit (about 0.85 to 1 for a YNd transformer)', 0.9, 'num'),
+        'In Service': ('', '1 = in service, 0 = out of service', 1, 'num'),
+    },
     'Loads': {
         'Load': ('', 'Load name', None, 'id'),
         'Bus': ('', 'Connection bus', None, 'text'),
@@ -142,9 +153,9 @@ SCHEMA = {
 }
 ORDER = list(SCHEMA)
 TYPE_OF = {'Substations': 'Substation', 'Buses': 'Bus', 'Lines': 'Line', 'Transformers': 'Transformer', 'Reactors': 'Reactor', 'Breakers': 'Breaker',
-           'Grids': 'Grid', 'Converters': 'Converter', 'Loads': 'Load', 'Relays': 'Relay'}
+           'Grids': 'Grid', 'Converters': 'Converter', 'Loads': 'Load', 'Relays': 'Relay', 'Earthing': 'Earthing point'}
 ICON = {'Substations': '🏢', 'Buses': '➖', 'Lines': '🗼', 'Transformers': '🔁', 'Reactors': '🌀', 'Grids': '🌐', 'Converters': '🔀', 'Breakers': '🔲',
-        'Loads': '🏭', 'Relays': '🛡️'}
+        'Loads': '🏭', 'Relays': '🛡️', 'Earthing': '⏚'}
 
 # conductor library: R20 (ohm/km, one sub-conductor), diameter (mm), GMR factor (GMR = k * radius), alpha (1/degC)
 CONDUCTORS = pd.DataFrame([
@@ -413,7 +424,7 @@ def validate_links(data):
         if r['Substation'] not in subs:
             err.append(f"Bus {r['Bus']}: substation '{r['Substation']}' not found")
     for k, cols in [('Lines', ['From Bus', 'To Bus']), ('Transformers', ['HV Bus', 'LV Bus']), ('Reactors', ['Bus']), ('Grids', ['Bus']),
-                    ('Converters', ['Bus']), ('Loads', ['Bus']), ('Relays', ['Bus']), ('Breakers', ['Bus'])]:
+                    ('Converters', ['Bus']), ('Loads', ['Bus']), ('Relays', ['Bus']), ('Breakers', ['Bus']), ('Earthing', ['Bus'])]:
         for _, r in d[k].iterrows():
             for c in cols:
                 if r[c] not in buses:
@@ -425,6 +436,75 @@ def validate_links(data):
     if (d['Grids']['Slack'] == 1).sum() != 1 and len(d['Grids']):
         err.append('Exactly one grid must be the slack (reference) grid')
     return err
+
+
+def _nm(x):
+    return re.sub(r'[^a-z0-9]', '', str(x).lower())
+
+
+def match_names(names, targets):
+    """For each name of an uploaded table: the equipment it means (same letters and digits, else the closest name with the same
+    equipment code, e.g. 'RB41'), or None."""
+    import difflib
+    tn = {_nm(t): t for t in targets}
+    out = []
+    for n in names:
+        k = _nm(n)
+        if not k:
+            out.append(None); continue
+        if k in tn:
+            out.append(tn[k]); continue
+        code = re.findall(r'[A-Za-z]+\d+', str(n))
+        cand = [t for t in targets if not code or code[-1].lower() in str(t).lower()]
+        best = difflib.get_close_matches(k, [_nm(t) for t in cand], n=1, cutoff=0.75)
+        out.append(tn[best[0]] if best else None)
+    return out
+
+
+def guess_columns(df, kind, targets):
+    """The column of an uploaded table that names the equipment, and which of its columns fill which field."""
+    best, name_col = -1, None
+    for c in df.columns:
+        m = sum(x is not None for x in match_names(df[c].astype(str).head(60), targets))
+        if m > best:
+            best, name_col = m, c
+    fields = [f for f, v in SCHEMA[kind].items() if v[3] != 'id']
+    mapping = {}
+    for c in df.columns:
+        if c == name_col:
+            continue
+        for f in fields:
+            if _nm(c) == _nm(f) or _nm(c).replace('kv', '') == _nm(f).replace('kv', '') and _nm(c):
+                mapping[c] = f
+    return name_col, mapping
+
+
+def import_table(data, kind, df, name_col, mapping):
+    """Values of an uploaded table written into the equipment of that type, matched by name. Empty cells change nothing.
+    Returns the new data and a report table (each row of the file: matched equipment and the values taken)."""
+    d = {k: v.copy() for k, v in data.items()}
+    T = d[kind]
+    idc = id_col(kind)
+    targets = list(T[idc])
+    match = match_names(df[name_col].astype(str), targets)
+    rep = []
+    for (_, r), eq in zip(df.iterrows(), match):
+        taken = []
+        if eq is not None:
+            i = T.index[T[idc] == eq][0]
+            for c, f in mapping.items():
+                v = r.get(c)
+                if v is None or (isinstance(v, float) and np.isnan(v)) or str(v).strip() == '':
+                    continue
+                if SCHEMA[kind][f][3] == 'num':
+                    v = pd.to_numeric(v, errors='coerce')
+                    if pd.isna(v):
+                        continue
+                T.at[i, f] = v
+                taken.append(f'{f} = {v:g}' if isinstance(v, (int, float, np.floating)) else f'{f} = {v}')
+        rep.append({'In the file': r[name_col], 'Equipment': eq or '— not found —', 'Values taken': ', '.join(taken) or '—'})
+    d[kind] = T
+    return d, pd.DataFrame(rep)
 
 
 # ------------------------------------------------------------------ pandapower model
@@ -464,6 +544,18 @@ def build(data, mode='pf', case='max', outages=(), load_scale=1.0, reactors_off=
             in_service=ins, tap_side='hv', tap_neutral=0, tap_min=-20, tap_max=20, tap_step_percent=1.0,
             tap_pos=int(round(float(r['Tap %']))), vector_group=vg_pp, vk0_percent=float(r['uk %']), vkr0_percent=float(r['ur %']),
             mag0_percent=100.0, mag0_rx=0.0, si0_hv_partial=0.9)
+    if mode == 'sc':                     # earthing points: a YNd unit per unit, its delta side on a bus of its own (zero-sequence path only)
+        for _, r in d['Earthing'].iterrows():
+            vg = str(r['Vector Group'] or '').upper().replace('N', 'N')
+            if r['Bus'] not in B or not bool(r['In Service']) or r['Earthing Point'] in outages or 'D' not in vg[1:]:
+                continue
+            hv = float(net.bus.at[B[r['Bus']], 'vn_kv'])
+            for i in range(max(int(r['Units'] or 1), 0)):
+                lb = pp.create_bus(net, vn_kv=hv / 4.0, name=f"{r['Earthing Point']} #{i + 1} (delta)")
+                pp.create_transformer_from_parameters(
+                    net, B[r['Bus']], lb, sn_mva=float(r['MVA']), vn_hv_kv=hv, vn_lv_kv=hv / 4.0, vkr_percent=0.3, vk_percent=float(r['uk %']),
+                    pfe_kw=0.0, i0_percent=0.0, shift_degree=330.0, name=f"{r['Earthing Point']} #{i + 1}", vector_group='YNd',
+                    vk0_percent=float(r['uk %']) * float(r['X0/X1'] or 1.0), vkr0_percent=0.3, mag0_percent=100.0, mag0_rx=0.0, si0_hv_partial=0.9)
     if mode == 'pf':
         for _, r in d['Reactors'].iterrows():
             if r['Bus'] in B:

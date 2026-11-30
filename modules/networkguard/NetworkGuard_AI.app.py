@@ -256,7 +256,7 @@ def view3d(d, key, lf=None, fs=None, start='network', label='🧊 3D view', open
 
 WHERE = {'Grids': 'the neighbouring grids (Short circuit page: "Grid short-circuit power from disturbance records" measures them from real faults)',
          'Lines': 'the lines (the relay settings files give the length and impedances: Equipment Data, "From relay settings files")',
-         'Reactors': 'the reactors (rating on the nameplate or in the reactor protection settings)',
+         'Reactors': 'the reactors (nameplate or setting calculations; a whole reactor list: Equipment Data, "From a table (CSV / Excel)")',
          'Transformers': 'the transformers (nameplate or test report: Equipment Data, "From transformer / reactor documents")'}
 
 
@@ -367,7 +367,8 @@ ABOUT = {
  "in": [
   "Single-line diagram (PDF drawing)",
   "Relay settings (.set files or the settings project as .zip)",
-  "Transformer and reactor documents, neighbouring-grid values",
+  "Transformer and reactor documents, or a table of values (e.g. a reactor list)",
+  "Earthing points (earthed star + delta units such as HVDC converter transformers), neighbouring-grid values",
   "Disturbance records of real faults (optional)"
  ],
  "out": [
@@ -588,7 +589,8 @@ with tabs[2]:
             M = pd.DataFrame(miss, columns=['Table', 'Equipment', 'Parameter'])
             st.dataframe(M.groupby(['Table', 'Parameter']).agg(Equipment=('Equipment', lambda s: ', '.join(s[:8]) + (' ...' if len(s) > 8 else '')),
                                                                Count=('Equipment', 'size')).reset_index(), hide_index=True, width=STRETCH)
-    src = st.radio('Enter the data', ['✍️ Form per equipment', '📑 From relay settings files', '📄 From transformer / reactor documents'], horizontal=True, key='ed_src')
+    src = st.radio('Enter the data', ['✍️ Form per equipment', '📑 From relay settings files', '📄 From transformer / reactor documents',
+                                     '📥 From a table (CSV / Excel)'], horizontal=True, key='ed_src')
     if src.startswith('✍️'):
         st.markdown("<div class='pg-note'>Press an equipment on the diagram, or choose it on the right. Write the values, or download its Excel form, "
                     "fill it and upload it.</div>", unsafe_allow_html=True)
@@ -707,6 +709,40 @@ with tabs[2]:
             if st.button(f'✅ Apply all recognised files: {nlin} lines and {nrel} relays (newest file of each line and relay)', type='primary',
                          key='set_apply_all'):
                 set_data(ni.apply_proposal(D, PA)); st.success(f'{nlin} lines and {nrel} relays applied.'); st.rerun()
+    elif src.startswith('📥'):
+        st.markdown("<div class='pg-note'>Upload a table with one row per equipment (for example a reactor list with names and MVAr). "
+                    "The rows are matched to the equipment by name; choose which columns fill which values, check the result and apply it. "
+                    "Empty cells change nothing.</div>", unsafe_allow_html=True)
+        kind = st.selectbox('Equipment type', ng.ORDER, format_func=lambda k: f'{ng.ICON[k]} {k}', index=ng.ORDER.index('Reactors'), key='imp_kind')
+        f = st.file_uploader('Table (CSV or Excel)', type=['csv', 'xlsx', 'xls'], key=f'imp_file_{kind}')
+        targets = list(D[kind][ng.id_col(kind)])
+        if f is not None and not targets:
+            st.info(f'No {kind.lower()} in the network yet: build the network first (Single-Line Diagram page).')
+        elif f is not None:
+            try:
+                T = pd.read_csv(io.BytesIO(f.getvalue())) if f.name.lower().endswith('.csv') else pd.read_excel(io.BytesIO(f.getvalue()))
+            except Exception as e:
+                T = None
+                st.error(f'Could not read {f.name}: {e}')
+            if T is not None and len(T.columns):
+                nc, mp = ng.guess_columns(T, kind, targets)
+                cols = list(T.columns)
+                nc = st.selectbox('Column with the equipment names', cols, index=cols.index(nc) if nc in cols else 0, key=f'imp_nc_{kind}')
+                fields = [x for x, v in ng.SCHEMA[kind].items() if v[3] != 'id']
+                sel = st.multiselect('Columns to take', [c for c in cols if c != nc], default=[c for c in mp if c != nc], key=f'imp_cols_{kind}')
+                mapping = {}
+                if sel:
+                    cc = st.columns(min(len(sel), 4))
+                    for j, c in enumerate(sel):
+                        mapping[c] = cc[j % len(cc)].selectbox(f'"{c}" fills', fields, index=fields.index(mp[c]) if mp.get(c) in fields else 0,
+                                                               key=f'imp_map_{kind}_{c}')
+                new_d, rep = ng.import_table(D, kind, T, nc, mapping)
+                found = int((rep['Equipment'] != '— not found —').sum())
+                st.caption(f'{found} of {len(rep)} row(s) matched an equipment.')
+                st.dataframe(rep, hide_index=True, width=STRETCH)
+                if st.button('✅ Apply these values to the network', type='primary', key=f'imp_go_{kind}', disabled=not mapping):
+                    set_data(new_d)
+                    st.rerun()
     else:
         st.markdown("<div class='pg-note'>Upload a transformer or reactor document (name plate, test report, protection settings): the rating, "
                     "voltages, impedance and vector group are searched in the text. Check the proposal and apply it.</div>", unsafe_allow_html=True)
